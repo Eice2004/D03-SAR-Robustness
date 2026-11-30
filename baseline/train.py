@@ -1,3 +1,8 @@
+import argparse
+import sys
+from datetime import datetime
+from functools import partial
+
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -12,17 +17,42 @@ from pathlib import Path
 from dataset import MSTAR_Dataset
 from model import AConvNet
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+from augmentation.joint_augmentation import apply_joint_augmentation
+from augmentation.occlusion import apply_occlusion
+from augmentation.speckle_noise import DEFAULT_L_POOL, apply_speckle_noise
+
 
 # ========== 1. 训练参数配置 ==========
 
-# 随机种子：与原作者SOC实验保持一致
-RANDOM_SEED = 12457
+parser = argparse.ArgumentParser(description="A-ConvNet 四种训练模式")
+parser.add_argument("--mode", choices=("baseline", "noise", "occlusion", "joint"),
+                    default="baseline", help="训练模式，默认 baseline")
+parser.add_argument("--seed", type=int, default=12457, help="训练随机种子")
+parser.add_argument("--epochs", type=int, default=100, help="训练轮数")
+parser.add_argument("--area-ratio", type=float, default=0.10, help="单块遮挡的固定面积占比")
+parser.add_argument("--occlusion-prob", type=float, default=1.0, help="遮挡概率")
+parser.add_argument("--fill-mode", choices=("mean", "zero"), default="mean", help="遮挡填充方式")
+parser.add_argument("--noise-prob", type=float, default=1.0, help="相干斑噪声施加概率")
+parser.add_argument("--looks", type=float, help="固定视数，默认按样本从 1、2、4、8 中抽取")
+args = parser.parse_args()
+if not 0 <= args.seed < 2**32 or args.epochs < 1:
+    parser.error("seed 必须为 32 位非负整数，epochs 必须至少为 1")
+if not 0 < args.area_ratio <= 1:
+    parser.error("area-ratio 必须大于 0 且不超过 1")
+if not (0 <= args.occlusion_prob <= 1 and 0 <= args.noise_prob <= 1):
+    parser.error("遮挡和噪声的概率必须在 0 到 1 之间")
+if args.looks is not None and not (np.isfinite(args.looks) and args.looks > 0):
+    parser.error("looks 必须是有限正数")
+
+RANDOM_SEED = args.seed
 
 # 每批读取的图像数量
 BATCH_SIZE = 100
 
 # 尾批次损失缩放修复后的正式训练，共100轮
-EPOCHS = 100
+EPOCHS = args.epochs
 
 # 优化器参数
 LEARNING_RATE = 0.001
@@ -34,19 +64,34 @@ WEIGHT_DECAY = 0.004
 LR_MILESTONES = [50]
 LR_DECAY = 0.1
 
-# 实验名称
-# 使用新的名称，避免覆盖之前发生故障的实验结果
-MODEL_NAME = "baseline2"
-
-# 可选的训练数据增强函数
-# 暂时没有增强函数，或需要运行原基线时，保持 None 即可
-# 增强函数写好并正确导入后，将 None 替换为函数名，例如：
-# TRAIN_TRANSFORM = apply_occlusion
-# 注意：这里只填写函数名，不加括号；Dataset 会为每张训练图像调用它
-# 如需固定增强参数，可使用 functools.partial 绑定参数后再赋值
-# 函数接收并返回 NumPy float32 数组，形状均为 (2, 88, 88)，数值须全部有限
-# 增强在训练随机裁剪之后、转换为 Tensor 之前执行；测试集不使用增强
+# Dataset 在训练随机裁剪后调用增强。基线使用干净的训练输入。
 TRAIN_TRANSFORM = None
+augmentation_settings = {}
+if args.mode in ("noise", "joint"):
+    augmentation_settings["noise"] = {
+        "p": args.noise_prob, "L": args.looks, "L_pool": DEFAULT_L_POOL
+    }
+if args.mode in ("occlusion", "joint"):
+    augmentation_settings["occlusion"] = {
+        "prob": args.occlusion_prob, "area_ratio": args.area_ratio,
+        "fill_mode": args.fill_mode, "patch_count": 1
+    }
+if args.mode == "noise":
+    TRAIN_TRANSFORM = partial(apply_speckle_noise, **augmentation_settings["noise"])
+elif args.mode == "occlusion":
+    TRAIN_TRANSFORM = partial(apply_occlusion, **augmentation_settings["occlusion"])
+elif args.mode == "joint":
+    augmentation_settings["order"] = ["noise", "occlusion"]
+    TRAIN_TRANSFORM = partial(apply_joint_augmentation, noise_prob=args.noise_prob,
+                              looks=args.looks, occlusion_prob=args.occlusion_prob,
+                              area_ratio=args.area_ratio, fill_mode=args.fill_mode)
+
+# 每次启动使用独立的结果目录，重复同一组参数也保留各自的记录。
+run_label = args.mode
+if args.mode == "joint":
+    run_label = f"joint-occ{args.area_ratio * 100:.10g}pct"
+MODEL_NAME = f"{run_label}-{datetime.now():%Y%m%d-%H%M%S-%f}"
+print("训练模式：", args.mode, "增强配置：", augmentation_settings)
 
 
 # ========== 2. 设置随机种子 ==========
@@ -90,9 +135,6 @@ print("随机种子：", RANDOM_SEED)
 
 # ========== 4. 设置模型和实验结果保存路径 ==========
 
-# 获取项目根目录，也就是D:\D03Test
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
 # 模型权重保存目录
 # 不同实验使用不同目录，避免实验结果相互覆盖
 CHECKPOINT_DIR = (
@@ -105,7 +147,7 @@ CHECKPOINT_DIR = (
 HISTORY_DIR = PROJECT_ROOT / "experiments" / "history"
 
 # 创建保存目录，如果目录已经存在则不重复创建
-CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+CHECKPOINT_DIR.mkdir(parents=True, exist_ok=False)
 HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
 # 训练记录文件
@@ -233,6 +275,8 @@ def evaluate(model, test_loader, device):
 history = {
 
     # 实验基本参数
+    "augmentation": args.mode,
+    "augmentation_settings": augmentation_settings,
     "random_seed": RANDOM_SEED,
     "epochs": EPOCHS,
     "batch_size": BATCH_SIZE,
